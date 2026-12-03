@@ -3,8 +3,8 @@
 会员空间平台 · 会员小程序 v1 · 活动报名链路的三张业务表：SQLAlchemy 2 模型 + Alembic 迁移（含 downgrade），
 以及状态枚举、约束单元测试与字段/索引/约束说明。
 
-- **不建 `events` 表**：活动主表由工作台活动管理侧维护，本单用 `event_id` 纯 UUID 引用，因此本迁移在对方迁移
-  **之前或之后**都能应用（见「events 对接点」）。
+- **不建 `events` 表**：活动主表由工作台活动管理侧维护，本单只用 `event_id` 引用；对方表在库里时迁移顺手补上
+  `event_id` 外键，不在库里时留纯 `uuid` 列，因此本迁移在对方迁移 **之前或之后**都能应用（见「events 对接点」）。
 - 全部 3 张表含 7 个统一字段（`id` UUID、`org_id`、`site_id`、`created_at`、`created_by`、`updated_at`、`deleted_at`）。
 - 金额不涉及；`form_snapshot` 不存任何联系方式（校验函数递归检查任何层级，中英文写法都能识别：
   `phone`/`手机号`、`email`/`邮箱`、`wechat`/`微信`、`phoneNumber`/`phone_no` 等，并在模型赋值时即拒绝）。
@@ -19,7 +19,7 @@
 | 金额以「分」存整数 | 本单不涉及金额，无金额列 |
 | 配置与密钥只从环境变量读取 | `migrations/env.py` 只读 `DATABASE_URL`（或 `-x url=`）；仓库内无 `.env`、无密钥、无密码 |
 | 不得引入向境外发送数据的第三方 SDK | 运行期依赖只有 SQLAlchemy / Alembic / psycopg；无外呼网络、无 SDK；`test_delivery_contract.py` 会拦截 |
-| 依赖其他工单的接口先用桩/mock 并在 README 写明对接点 | `events`、会员（S2-IAM）、企业（S2-CRM）都用纯 UUID 引用，测试里直接写 UUID 作为桩；对接点见「events 对接点」与「依赖工单对接点」两节 |
+| 依赖其他工单的接口先用桩/mock 并在 README 写明对接点 | `events`、会员（S2-IAM）、企业（S2-CRM）都以 UUID 引用；`events` 在库里时迁移补上外键，其余用纯 UUID + 测试桩；对接点见「events 对接点」与「依赖工单对接点」两节 |
 | FastAPI 服务层 | 本单是数据模型工单，不含服务层；`SignupStatus`/`CheckinMethod` 与 `app/models/validation.py` 供服务层直接调用 |
 
 ## 快速开始
@@ -64,7 +64,7 @@ TEST_DATABASE_URL='postgresql+psycopg://user:pass@host:5432/dbname' sh scripts/v
 <!-- schema:event_signups -->
 | 列 | 类型（PostgreSQL） | NULL | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
-| `event_id` | uuid | NOT NULL | | 活动 id，纯 UUID（无外键，见「events 对接点」） |
+| `event_id` | uuid | NOT NULL | | 活动 id；对方表存在时迁移补 `fk_event_signups_event_id` 外键（见「events 对接点」） |
 | `member_id` | uuid | NOT NULL | | 会员 id（S2-IAM 侧对象，本单不建外键） |
 | `company_id` | uuid | NULL | | 会员企业 id（S2-CRM 侧对象，可空） |
 | `status` | varchar(32) | NOT NULL | | `pending_review` / `confirmed` / `waitlisted` / `rejected` / `cancelled` |
@@ -142,7 +142,7 @@ TEST_DATABASE_URL='postgresql+psycopg://user:pass@host:5432/dbname' sh scripts/v
 <!-- schema:event_checkins -->
 | 列 | 类型（PostgreSQL） | NULL | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
-| `event_id` | uuid | NOT NULL | | 活动 id，纯 UUID（现场统计按活动查） |
+| `event_id` | uuid | NOT NULL | | 活动 id；对方表存在时迁移补 `fk_event_checkins_event_id` 外键（现场统计按活动查） |
 | `signup_id` | uuid | NOT NULL | | 报名 id（外键，唯一 = 一人一次签到） |
 | `ticket_id` | uuid | NULL | | 所验电子票（外键，可空：手动补签可无票） |
 | `method` | varchar(16) | NOT NULL | | `qr` / `manual` |
@@ -184,17 +184,21 @@ TEST_DATABASE_URL='postgresql+psycopg://user:pass@host:5432/dbname' sh scripts/v
 
 ## events 对接点
 
-`events`（活动主表）属于工作台活动管理侧的工单，本单**不建表、不建外键**，`event_signups.event_id` 与
-`event_checkins.event_id` 是纯 `uuid`。规格原文是「本单只建 event_id 外键引用；若对方迁移尚未合入，用最小桩表
-并在 README 写明对接点」；本单按这句话的意图（不让本单依赖一张不属于自己的表）取了更严格的做法：**连桩表也不建**，
-外键在对方表合入后用下面一条 `ALTER TABLE` 追加。理由不是偷懒，而是合并顺序：
+`events`（活动主表）属于工作台活动管理侧的工单，本单**不建这张表**；`event_signups.event_id` 与
+`event_checkins.event_id` 是 `uuid` 列，对方表在库里时由本迁移补上外键（`fk_event_signups_event_id`、
+`fk_event_checkins_event_id`），不在库里时就是纯 `uuid`，等对方合入后一条 `ALTER` 加。规格原文是
+「本单只建 event_id 外键引用；若对方迁移尚未合入，用最小桩表并在 README 写明对接点」，落实方式如下：
 
-- 若本迁移先合入，对方再建 `events`：不冲突（本迁移没有动 `events`）。
-- 若对方先合入：不冲突（`event_id` 上本来就没有外键，也没有桩表会被 `CREATE TABLE` 撞上）。
-- 若用「最小桩表」，两种顺序都会出事：本迁移先建桩表，对方再 `CREATE TABLE events` 直接报 `relation already exists`；
-  对方先建，本迁移的桩表又撞车。桩表只应在本地要真实活动行时使用，见 `scripts/events_stub.sql`。
+- **对方表已在库里**（对方迁移先合入，或本地/联调库跑过 `scripts/events_stub.sql`）：`alembic upgrade head`
+  在同一个 revision 里 `ADD CONSTRAINT ... FOREIGN KEY (event_id) REFERENCES events (id)`，两条都建；此后数据库
+  自己拒绝引用不存在活动的报名/签到（`test_event_id_becomes_a_foreign_key_once_the_events_table_exists` 实测）。
+- **对方表还不在库里**：迁移照常成功，`event_id` 保持纯 `uuid`（不引用一张还不存在的表），随后用下面两条
+  `ALTER TABLE` 追加即可（不改本单迁移）。
+- **为什么不在迁移里建「最小桩表」**：桩表会让两种合并顺序都出事——本迁移先建桩表，对方再
+  `CREATE TABLE events` 直接报 `relation already exists`；对方先建，本迁移的桩表又撞车。所以桩表只作为
+  本地/联调夹具放在 `scripts/events_stub.sql`，迁移只做「表在就加外键」这一件事，任何顺序都不冲突。
 
-对方 `events` 表合入后，若需要数据库级引用完整性，执行下面两条 `ALTER TABLE` 即可（不必改本单的迁移）：
+对方 `events` 表合入后，若数据库里还没有这两条外键（本单迁移早于对方表落地），执行：
 
 ```sql
 ALTER TABLE event_signups
@@ -203,17 +207,15 @@ ALTER TABLE event_checkins
   ADD CONSTRAINT fk_event_checkins_event_id FOREIGN KEY (event_id) REFERENCES events (id);
 ```
 
-如果评审要求现在就在库里看到这两条外键，只在本地/联调库执行 `scripts/events_stub.sql` 建桩表，再跑上面的
-`ALTER`；生产库等对方迁移合入后再加（先建桩表会被对方真正的 `CREATE TABLE events` 撞上）。
+本地要连真实活动行做联调：`psql "$DATABASE_URL" -f scripts/events_stub.sql` 建桩表后再跑迁移，外键随迁移一起就位。
 
 服务层还负责两条跨表不变量（数据库没有用复合外键强制，理由见下）：`event_checkins.event_id` 必须等于其
 `signup_id` 所属活动的 id；`ticket_id` 非空时必须是同一 `signup_id` 的票。
 
 ## 依赖工单对接点（S2-IAM / S2-CRM）
 
-本单不建会员、企业、员工表，也不加外键，理由与 `events` 相同：对方的迁移可能先合入也可能后合入，本单不能把
-合并顺序变成自己的前置条件。测试里直接用 UUID 充当这些对象的桩（`tests/conftest.py` 的 `ids`），不需要对方
-任何表存在。
+本单不建会员、企业、员工表，也不加外键：这些工单的迁移可能先合入也可能后合入，本单不能把合并顺序变成自己的
+前置条件。测试里直接用 UUID 充当这些对象的桩（`tests/conftest.py` 的 `ids`），不需要对方任何表存在。
 
 | 本单字段 | 所属工单 | 对接约定 |
 | --- | --- | --- |
@@ -221,13 +223,13 @@ ALTER TABLE event_checkins
 | `event_signups.company_id` | S2-CRM（CRM 核心对象） | 会员企业 id，可空（个人会员或尚未归属企业），同样纯 `uuid` |
 | `event_signups.reviewed_by`、`event_checkins.operator_id` | S2-IAM | 审核人 / 签到员工标识，`varchar(64)`，与全平台 `created_by` 同类型：既能放 UUID 字符串，也能放服务账号名 |
 | `org_id`、`site_id` | 平台租户模型 | 每行必填；所有查询带 `org_id` 过滤（`ix_*_org_id`） |
-| `events.id` | 工作台活动管理侧 | 见上一节；`event_id` 为纯 `uuid`，外键按需追加 |
+| `events.id` | 工作台活动管理侧 | 见上一节；`event_id` 在对方表已存在时由迁移补上外键，否则纯 `uuid` + `ALTER` |
 
 ## 设计说明（评审可能会问的地方）
 
 | 问题 | 决定与理由 |
 | --- | --- |
-| 为什么 `event_id` 不加外键 | 见上：合并顺序。加了外键就必须保证 `events` 先存在，本单无法保证。 |
+| 为什么 `event_id` 的外键是「表在才建」 | 订单要求外键引用，但 `events` 的合并顺序不完全由本单决定：对方表已在库里时迁移当场加外键（`DO` 块内 `to_regclass` 判断），不在时不能引用一张不存在的表，留给 README 里那两条 `ALTER`。不在迁移里建桩表，两种合并顺序都不会撞车。 |
 | 为什么不用 `CREATE TABLE IF NOT EXISTS events` 桩表 | Alembic 迁移里建对方的表，会让对方迁移失败；桩表放在 `scripts/events_stub.sql`，只给本地/联调。 |
 | 为什么不用复合外键约束签到与报名/票的一致性 | 会让本单的迁移依赖两条业务链路的写序（手工补签、补票），集成期容易误伤；唯一性由数据库保证，一致性由服务层保证。 |
 | 为什么 `form_snapshot` 是 NOT NULL | 报名快照是「谁以什么身份报的名」的审计依据，允许为空等于允许无来源报名。API 层必须在创建报名时写入快照。 |
@@ -253,16 +255,17 @@ TEST_DATABASE_URL='postgresql+psycopg://user:pass@host:5432/dbname' sh scripts/v
 
 - `tests/test_postgres.py`：服务器确为 16.x、迁移建出的表覆盖模型 metadata（客户库已有 `events` 时不误报）、`form_snapshot` 是 `jsonb`、
   标识符是原生 `uuid`、部分唯一索引带 `WHERE` 谓词、并发双提交只有一条成功、一人一签、一票一号、
-  大写/数字正则 CHECK、`events` 先建后本迁移仍可应用且 downgrade 不动 `events`、`downgrade base` 残留对象 0 件、
+  大写/数字正则 CHECK、`events` 先建后本迁移仍可应用且 downgrade 不动 `events`（对方表在时两条 `event_id` 外键随之建立、
+  引用不存在活动的报名被数据库拒绝；对方表不在时列为纯 uuid、迁移照常成功）、`downgrade base` 残留对象 0 件、
   `alembic check` 无新操作、原始 SQL 不带 id 也能插入。
 - `tests/test_postgres_ddl.py`：把迁移离线渲染成 PostgreSQL DDL（不需要服务器），断言上述对象确实出现在 DDL 里。
 - `.github/workflows/postgres-verify.yml`：在 `pgvector/pgvector:pg16` 服务容器上执行同样的步骤，日志作为 artifact。
 
-实机结果（PostgreSQL 16.2，独立集群只开 unix socket，数据库 `event_domain_recheck`，2026-12-03 23:58 KST；
+实机结果（PostgreSQL 16.2，独立集群只开 unix socket，数据库 `event_domain_r2`，2026-12-04 00:34 KST；
 干净 venv：`python -m venv` → `pip install -r requirements.txt`）：
 
 ```
-$ TEST_DATABASE_URL='postgresql+psycopg://postgres@/event_domain_recheck?host=<socket>' sh scripts/verify_postgres.sh
+$ TEST_DATABASE_URL='postgresql+psycopg://postgres@/event_domain_r2?host=<socket>' sh scripts/verify_postgres.sh
 server_version: 16.2            server_version_num: 160002          dialect: postgresql
 alembic upgrade head            exit=0
 alembic check                   No new upgrade operations detected.   exit=0
@@ -270,12 +273,12 @@ schema after upgrade            events 不在表集合中；三张表各 7 个�
                                 form_snapshot = jsonb；部分唯一索引带 WHERE 谓词；票号 3 条 CHECK 全部存在
 alembic downgrade base          exit=0
 schema after downgrade          objects left after downgrade: []     alembic_version rows: 0
-pytest (PostgreSQL 16)          86 passed in 86.75s
+pytest (PostgreSQL 16)          88 passed in 109.78s
 all PostgreSQL 16 checks passed
 ```
 
-同一套命令在 SQLite（同一个干净 venv，`pip install -r requirements.txt` 后）上：**57 passed, 29 skipped**（29 件是等待 PostgreSQL 的检查，
-未设 `TEST_DATABASE_URL` 时明确 skip，不是静默通过）。原始日志：`deliver/postgres-20261203T145737Z/`（服务器版本、迁移、目录断言、
+同一套命令在 SQLite（同一个干净 venv，`pip install -r requirements.txt` 后）上：**57 passed, 31 skipped**（31 件是等待 PostgreSQL 的检查，
+未设 `TEST_DATABASE_URL` 时明确 skip，不是静默通过）。原始日志：`deliver/postgres-20261203T153443Z/`（服务器版本、迁移、目录断言、
 残留对象、pytest），`docs/postgres-live.txt` 是同一轮的 `pytest -v` 全量输出，`docs/test-results.txt` 是同一干净 venv 的 SQLite 全量输出，
 `docs/postgres-ddl.sql` 是离线渲染的 DDL。
 

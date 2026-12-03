@@ -3,9 +3,9 @@
 One person, one check-in: ``signup_id`` is unique, so a second scan of the same
 pass fails in the database rather than creating a second attendance record.
 ``ticket_id`` may be null because a manual 补签 does not need a ticket;
-``event_id`` is carried on the row for on-site statistics and is a plain UUID
-for the same reason as everywhere else — the ``events`` table is the workbench
-team's.
+``event_id`` is carried on the row for on-site statistics, a plain UUID column
+that the revision gives a foreign key to ``events`` whenever that table exists
+(the ``events`` table is the workbench team's — see README, 对接点).
 
 Invariants kept by the service layer rather than by a composite foreign key
 (see README, 对接点): ``event_id`` must equal the event of the referenced

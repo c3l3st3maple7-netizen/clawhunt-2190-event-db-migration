@@ -97,6 +97,16 @@ ALTER TABLE event_checkins ALTER COLUMN id SET DEFAULT gen_random_uuid();
 
 ALTER TABLE event_tickets ADD CONSTRAINT ck_event_tickets_ticket_no_charset CHECK (ticket_no ~ '^[A-Z0-9]{12}$');
 
+DO $$
+BEGIN
+  IF to_regclass('events') IS NOT NULL THEN
+    ALTER TABLE event_signups
+      ADD CONSTRAINT fk_event_signups_event_id FOREIGN KEY (event_id) REFERENCES events (id);
+    ALTER TABLE event_checkins
+      ADD CONSTRAINT fk_event_checkins_event_id FOREIGN KEY (event_id) REFERENCES events (id);
+  END IF;
+END $$;
+
 INSERT INTO alembic_version (version_num) VALUES ('31b663ebd386') RETURNING alembic_version.version_num;
 
 COMMIT;

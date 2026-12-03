@@ -19,7 +19,8 @@ What they prove, and why each needs a real server rather than SQLite:
 * the partial unique index carries its ``WHERE`` predicate, and it holds under two
   concurrent transactions, not only in a sequential test;
 * ``events`` may exist before the revision (workbench team's table, either merge
-  order) and the revision never creates or drops it;
+  order) and the revision never creates or drops it — when it is there, the two
+  ``event_id`` foreign keys are added in the same upgrade;
 * a row inserted by raw SQL without ``id`` still gets one (``gen_random_uuid()``).
 """
 
@@ -249,8 +250,13 @@ def test_identifiers_are_native_uuid(postgres_engine):
     assert types == {"id": "uuid", "org_id": "uuid", "event_id": "uuid", "member_id": "uuid"}
 
 
-def test_event_id_is_a_plain_uuid_without_a_foreign_key(postgres_engine):
-    """The workbench team owns ``events``: this revision must not depend on it."""
+def test_event_id_references_events_only_when_that_table_exists(postgres_engine):
+    """The workbench team owns ``events``: this revision must not depend on it.
+
+    This database was migrated before their table existed, so ``event_id`` is a plain
+    uuid and the only foreign keys are the three inside this delivery. The companion test
+    below proves the two ``event_id`` keys appear the moment their table is there.
+    """
     with postgres_engine.connect() as connection:
         targets = {
             tuple(row)
@@ -504,6 +510,123 @@ def test_the_revision_applies_after_the_events_table_already_exists():
         result = alembic("downgrade", "base", url=url)
         assert result.returncode == 0, result.stderr
         assert catalog(engine) == before
+        engine.dispose()
+    finally:
+        drop_database(name)
+
+
+def test_event_id_becomes_a_foreign_key_once_the_events_table_exists():
+    """订单要求的 event_id 外键：对方表在库里时，本次 upgrade 就把两条外键建上。
+
+    The order asks for ``event_id`` to be a foreign key to ``events``, with a minimal stub
+    while the workbench team's migration has not landed. This database already carries their
+    table (the same shape ``scripts/events_stub.sql`` builds), so the revision adds both keys
+    in the same upgrade — and the database, not the service layer, refuses a signup for an
+    event that does not exist. The next test covers the other merge order.
+    """
+    name, url = temp_database("eventfk")
+    try:
+        engine = create_engine(url, future=True)
+        stub = (ROOT / "scripts" / "events_stub.sql").read_text(encoding="utf-8")
+        with engine.begin() as connection:
+            connection.exec_driver_sql(stub)
+
+        result = alembic("upgrade", "head", url=url)
+        assert result.returncode == 0, result.stderr
+
+        with engine.connect() as connection:
+            keys = dict(
+                connection.execute(
+                    text(
+                        "select conname, pg_get_constraintdef(oid) from pg_constraint "
+                        "where conrelid in ('event_signups'::regclass, 'event_checkins'::regclass) "
+                        "and contype = 'f'"
+                    )
+                ).fetchall()
+            )
+        assert keys["fk_event_signups_event_id"] == "FOREIGN KEY (event_id) REFERENCES events(id)"
+        assert keys["fk_event_checkins_event_id"] == "FOREIGN KEY (event_id) REFERENCES events(id)"
+
+        org, site, event, member = uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "insert into events (id, org_id, site_id, title, starts_at) "
+                    "values (:event, :org, :site, '虚构活动', now())"
+                ),
+                {"event": event, "org": org, "site": site},
+            )
+
+        ids = {"org": org, "site": site, "event": event, "member": member, "company": None}
+        with Session(engine) as session:
+            session.add(signup(ids))
+            session.commit()
+
+        # An event id nobody created is refused by the key itself, not by the application.
+        other = {"org": org, "site": site, "event": uuid.uuid4(), "member": uuid.uuid4(), "company": None}
+        with pytest.raises(IntegrityError) as error:
+            with Session(engine) as session:
+                session.add(signup(other))
+                session.commit()
+        assert "fk_event_signups_event_id" in str(error.value)
+
+        # Our downgrade must leave their table (and its row) exactly as it found them.
+        result = alembic("downgrade", "base", url=url)
+        assert result.returncode == 0, result.stderr
+        with engine.connect() as connection:
+            remaining = connection.execute(text("select count(*) from events")).scalar_one()
+            keys = connection.execute(
+                text(
+                    "select count(*) from pg_constraint where confrelid = 'events'::regclass "
+                    "and contype = 'f'"
+                )
+            ).scalar_one()
+        assert remaining == 1
+        assert keys == 0
+        engine.dispose()
+    finally:
+        drop_database(name)
+
+
+def test_event_id_stays_a_plain_uuid_until_the_events_table_lands():
+    """The other merge order: without their table the revision still applies, no dangling key.
+
+    A database that gets ``events`` later adds the two keys with the ``ALTER TABLE`` pair in
+    the README; until then nothing references a table that is not there.
+    """
+    name, url = temp_database("noevent")
+    try:
+        engine = create_engine(url, future=True)
+        result = alembic("upgrade", "head", url=url)
+        assert result.returncode == 0, result.stderr
+        with engine.connect() as connection:
+            to_events = connection.execute(
+                text(
+                    "select count(*) from pg_constraint where confrelid = to_regclass('events') "
+                    "and contype = 'f'"
+                )
+            ).scalar_one()
+            all_keys = connection.execute(
+                text(
+                    "select conname from pg_constraint where contype = 'f' "
+                    "and conrelid in ('event_signups'::regclass, 'event_checkins'::regclass)"
+                )
+            ).scalars().all()
+        assert to_events == 0
+        assert "fk_event_signups_event_id" not in all_keys
+        assert "fk_event_checkins_event_id" not in all_keys
+
+        # A signup still lands: nothing here depends on a table this delivery does not own.
+        ids = {
+            "org": uuid.uuid4(),
+            "site": uuid.uuid4(),
+            "event": uuid.uuid4(),
+            "member": uuid.uuid4(),
+            "company": None,
+        }
+        with Session(engine) as session:
+            session.add(signup(ids))
+            session.commit()
         engine.dispose()
     finally:
         drop_database(name)

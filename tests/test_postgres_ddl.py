@@ -15,6 +15,7 @@ The live-server checks are in ``tests/test_postgres.py`` (skipped unless
 from __future__ import annotations
 
 import io
+import re
 
 import pytest
 from alembic import command
@@ -100,9 +101,25 @@ def test_the_postgresql_only_parts_are_rendered(upgrade_sql):
 
 
 def test_the_revision_never_creates_the_events_table(upgrade_sql):
-    """The workbench team owns ``events``; a stub here would collide with their migration."""
+    """The workbench team owns ``events``; a stub here would collide with their migration.
+
+    The only mention the revision may make of their table is the conditional foreign key
+    (``to_regclass('events')`` + ``REFERENCES events (id)``), which is a reference, not a
+    definition: nothing is created or dropped on their side.
+    """
     assert "CREATE TABLE events" not in upgrade_sql
-    assert "events" not in upgrade_sql.replace("event_signups", "").replace("event_tickets", "").replace("event_checkins", "")
+    assert "DROP TABLE events" not in render("downgrade")
+    remaining = upgrade_sql
+    for allowed in (
+        r"IF to_regclass\('events'\) IS NOT NULL THEN",
+        r"ADD CONSTRAINT fk_event_signups_event_id FOREIGN KEY \(event_id\) REFERENCES events \(id\);",
+        r"ADD CONSTRAINT fk_event_checkins_event_id FOREIGN KEY \(event_id\) REFERENCES events \(id\);",
+    ):
+        remaining = re.sub(allowed, "", remaining)
+    # With the three allowed statements removed, no reference to their table may be left.
+    assert "events" not in remaining.replace("event_signups", "").replace("event_tickets", "").replace(
+        "event_checkins", ""
+    ), remaining
 
 
 def test_the_indexes_the_order_asks_for_are_rendered(upgrade_sql):

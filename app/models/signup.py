@@ -7,8 +7,9 @@ A rejected, cancelled or soft-deleted row therefore no longer blocks a new
 registration — which is exactly what a resubmission flow needs — while two
 concurrent taps on 报名 cannot both land.
 
-``event_id`` is a plain UUID: the ``events`` table belongs to the workbench
-team and this revision must apply before or after theirs (see README, 对接点).
+``event_id`` references the workbench team's ``events`` table without owning it:
+the column is a plain UUID and the revision adds the foreign key when their table
+is already there, so it applies before or after theirs (see README, 对接点).
 """
 
 from __future__ import annotations
