@@ -1,0 +1,201 @@
+name: PostgreSQL 16 verification (S3-MINI-046)
+
+# The order's stack is PostgreSQL 16 (pgvector). This workflow runs the delivery against a real
+# PostgreSQL 16 server — the same image the deployment uses — instead of SQLite:
+#
+#   1. server version and the pgvector extension
+#   2. alembic upgrade head        (builds the three domain tables; no events table)
+#   3. psql: the objects the migration created (version stamp, JSONB column, partial unique index,
+#      native uuid, gen_random_uuid() default, the PostgreSQL-only ticket charset CHECK,
+#      the seven unified columns on all three tables)
+#   4. alembic check               (no new upgrade operations)
+#   5. alembic downgrade base      (drops them again; nothing left behind)
+#   6. alembic upgrade head        (rebuilds them)
+#   7. merge order: events table first, then this revision, then downgrade base — events survives
+#   8. pytest -v                   (the whole suite on PostgreSQL 16, the PostgreSQL checks no longer skipped)
+#   9. sh scripts/verify_postgres.sh (the one command from the README)
+#
+# Every step's raw output is also written under deliver/ and uploaded as the postgres-16-logs artifact.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  postgres-16:
+    name: PostgreSQL 16 — migration up/down, merge order, full pytest suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      TEST_DATABASE_URL: postgresql+psycopg://doc:doc@127.0.0.1:5432/doc
+      ORDER_DATABASE_URL: postgresql+psycopg://doc:doc@127.0.0.1:5432/order_check
+      PGPASSWORD: doc
+      PGHOST: 127.0.0.1
+      PGUSER: doc
+      PGDATABASE: doc
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: doc
+          POSTGRES_PASSWORD: doc
+          POSTGRES_DB: doc
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U doc -d doc"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: PostgreSQL server version and pgvector
+        run: |
+          set -euo pipefail
+          mkdir -p deliver
+          {
+            echo "## PostgreSQL 16 service container"
+            echo '```'
+            psql -c "select version();"
+            psql -c "select current_setting('server_version_num') as server_version_num;"
+            psql -c "create extension if not exists vector;"
+            psql -c "select extname, extversion from pg_extension order by 1;"
+            echo '```'
+          } | tee deliver/postgres-server.log
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          python - <<'PY' | tee deliver/postgres-environment.log
+          import platform, sys
+          import alembic, sqlalchemy, psycopg
+          print("python:", sys.version.split()[0], platform.platform())
+          print("sqlalchemy:", sqlalchemy.__version__)
+          print("alembic:", alembic.__version__)
+          print("psycopg:", psycopg.__version__)
+          PY
+          pip freeze | tee deliver/postgres-pip-freeze.log
+
+      - name: "alembic upgrade head, then alembic check"
+        run: |
+          set -euo pipefail
+          {
+            echo '$ alembic -x url="$TEST_DATABASE_URL" upgrade head'
+            alembic -x url="$TEST_DATABASE_URL" upgrade head
+            echo '$ alembic -x url="$TEST_DATABASE_URL" current'
+            alembic -x url="$TEST_DATABASE_URL" current
+            echo '$ alembic -x url="$TEST_DATABASE_URL" check'
+            alembic -x url="$TEST_DATABASE_URL" check
+          } 2>&1 | tee deliver/postgres-alembic-upgrade.log
+
+      - name: "psql: state after upgrade head"
+        run: |
+          set -euo pipefail
+          {
+            echo '$ psql: the tables the migration created'
+            psql -c "select table_name from information_schema.tables where table_schema = 'public' order by 1"
+            echo '-- the snapshot column is really JSONB, not JSON'
+            psql -c "select column_name, data_type from information_schema.columns where table_schema = 'public' and table_name = 'event_signups' and column_name in ('form_snapshot','id','event_id') order by 1"
+            echo '-- the partial unique index carries its predicate'
+            psql -c "select indexdef from pg_indexes where schemaname = 'public' and indexname = 'uq_event_signups_active'"
+            echo '-- every domain table carries the seven unified columns'
+            psql -c "select table_name, count(*) filter (where column_name in ('id','org_id','site_id','created_at','created_by','updated_at','deleted_at')) as common_columns from information_schema.columns where table_schema = 'public' and table_name in ('event_signups','event_tickets','event_checkins') group by 1 order by 1"
+            echo '-- id is filled by the server when the caller omits it'
+            psql -tAc "select column_default from information_schema.columns where table_name='event_signups' and column_name='id'"
+            echo '-- ticket number: length, case (portable) and charset (PostgreSQL regex)'
+            psql -c "select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'event_tickets'::regclass and contype = 'c' order by 1"
+            echo '-- a duplicate live signup is refused by the partial index; a cancelled one is not'
+            psql -v ON_ERROR_STOP=1 -c "insert into event_signups (id, org_id, site_id, event_id, member_id, status, form_snapshot) values ('00000000-0000-0000-0000-000000000011', '00000000-0000-0000-0000-0000000000a1', '00000000-0000-0000-0000-0000000000b1', '00000000-0000-0000-0000-0000000000e1', '00000000-0000-0000-0000-000000000012', 'confirmed', '{\"name\":\"虚构\"}');"
+            echo '-- expected: unique violation on uq_event_signups_active (same event_id + member_id, both active)'
+            duplicate="$(psql -v ON_ERROR_STOP=0 -c "insert into event_signups (id, org_id, site_id, event_id, member_id, status, form_snapshot) values ('00000000-0000-0000-0000-000000000013', '00000000-0000-0000-0000-0000000000a1', '00000000-0000-0000-0000-0000000000b1', '00000000-0000-0000-0000-0000000000e1', '00000000-0000-0000-0000-000000000012', 'waitlisted', '{\"name\":\"虚构\"}');" 2>&1)"
+            echo "$duplicate"
+            echo "$duplicate" | grep -q 'uq_event_signups_active' || { echo 'FAIL: the second active signup was not rejected by uq_event_signups_active'; exit 1; }
+            echo '-- after the first row is cancelled, a new signup for the same event and member is accepted'
+            psql -v ON_ERROR_STOP=1 -c "update event_signups set status = 'cancelled', cancelled_at = now(), cancel_reason = '行程冲突' where id = '00000000-0000-0000-0000-000000000011';"
+            psql -v ON_ERROR_STOP=1 -c "insert into event_signups (id, org_id, site_id, event_id, member_id, status, form_snapshot) values ('00000000-0000-0000-0000-000000000015', '00000000-0000-0000-0000-0000000000a1', '00000000-0000-0000-0000-0000000000b1', '00000000-0000-0000-0000-0000000000e1', '00000000-0000-0000-0000-000000000012', 'confirmed', '{\"name\":\"虚构\"}');"
+            psql -tAc "select count(*) from event_signups;" | grep -qx 2 || { echo 'FAIL: re-signup after cancel was not accepted'; exit 1; }
+            psql -c "select id, status from event_signups order by id;"
+            psql -c "delete from event_signups;"
+          } 2>&1 | tee deliver/postgres-schema-after-upgrade.log
+
+      - name: "alembic downgrade base — nothing of ours is left behind"
+        run: |
+          set -euo pipefail
+          {
+            echo '$ alembic -x url="$TEST_DATABASE_URL" downgrade base'
+            alembic -x url="$TEST_DATABASE_URL" downgrade base
+            echo '$ alembic -x url="$TEST_DATABASE_URL" current  (empty: the database is at no revision)'
+            alembic -x url="$TEST_DATABASE_URL" current
+            echo '$ psql: objects left in schema public (alembic_version and its own index excluded)'
+            remaining=$(psql -tAc "select count(*) from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relname not like 'alembic_version%'")
+            stamped=$(psql -tAc "select count(*) from alembic_version")
+            echo "objects left after downgrade: $remaining"
+            echo "alembic_version rows after downgrade: $stamped"
+            test "$remaining" = "0"
+            test "$stamped" = "0"
+          } 2>&1 | tee deliver/postgres-schema-after-downgrade.log
+
+      - name: "alembic upgrade head (again, after the downgrade)"
+        run: |
+          set -euo pipefail
+          {
+            echo '$ alembic -x url="$TEST_DATABASE_URL" upgrade head'
+            alembic -x url="$TEST_DATABASE_URL" upgrade head
+            echo '$ alembic -x url="$TEST_DATABASE_URL" current'
+            alembic -x url="$TEST_DATABASE_URL" current
+          } 2>&1 | tee deliver/postgres-alembic-upgrade2.log
+
+      - name: "merge order: the workbench team's events table exists first"
+        run: |
+          set -euo pipefail
+          createdb order_check
+          {
+            echo '$ psql -d order_check -f scripts/events_stub.sql'
+            psql -d order_check -f scripts/events_stub.sql
+            echo '$ alembic -x url="$ORDER_DATABASE_URL" upgrade head   (our revision on top of theirs)'
+            alembic -x url="$ORDER_DATABASE_URL" upgrade head
+            echo '$ psql -d order_check: tables'
+            psql -d order_check -c "select table_name from information_schema.tables where table_schema = 'public' order by 1"
+            echo '$ alembic -x url="$ORDER_DATABASE_URL" downgrade base  (their table must survive)'
+            alembic -x url="$ORDER_DATABASE_URL" downgrade base
+            echo '$ psql -d order_check: tables after our downgrade'
+            psql -d order_check -c "select table_name from information_schema.tables where table_schema = 'public' order by 1"
+            psql -d order_check -tAc "select count(*) from information_schema.tables where table_schema = 'public' and table_name = 'events'" | grep -qx 1
+          } 2>&1 | tee deliver/postgres-merge-order.log
+
+      - name: "pytest -v on PostgreSQL 16"
+        run: |
+          set -euo pipefail
+          TEST_DATABASE_URL="$TEST_DATABASE_URL" ORDER_TEST_DATABASE_URL="$ORDER_DATABASE_URL" python -m pytest -v -o addopts= 2>&1 | tee deliver/postgres-pytest.log
+          echo '### pytest on PostgreSQL 16' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          tail -1 deliver/postgres-pytest.log >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "scripts/verify_postgres.sh (the README's one command)"
+        run: |
+          set -euo pipefail
+          TEST_DATABASE_URL="$TEST_DATABASE_URL" sh scripts/verify_postgres.sh 2>&1 | tee deliver/postgres-verify-script.log
+
+      - name: Upload the raw logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: postgres-16-logs
+          path: deliver/*.log
+          if-no-files-found: warn
+          retention-days: 90

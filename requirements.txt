@@ -1,0 +1,5 @@
+sqlalchemy>=2
+alembic>=1.13
+pytest>=8
+# PostgreSQL 16 driver for the deployment and the CI verification job (not needed for SQLite)
+psycopg[binary]>=3.2
