@@ -121,7 +121,9 @@ jobs:
             echo '-- a duplicate live signup is refused by the partial index; a cancelled one is not'
             psql -v ON_ERROR_STOP=1 -c "insert into event_signups (id, org_id, site_id, event_id, member_id, status, form_snapshot) values ('00000000-0000-0000-0000-000000000011', '00000000-0000-0000-0000-0000000000a1', '00000000-0000-0000-0000-0000000000b1', '00000000-0000-0000-0000-0000000000e1', '00000000-0000-0000-0000-000000000012', 'confirmed', '{\"name\":\"虚构\"}');"
             echo '-- expected: unique violation on uq_event_signups_active (same event_id + member_id, both active)'
-            duplicate="$(psql -v ON_ERROR_STOP=0 -c "insert into event_signups (id, org_id, site_id, event_id, member_id, status, form_snapshot) values ('00000000-0000-0000-0000-000000000013', '00000000-0000-0000-0000-0000000000a1', '00000000-0000-0000-0000-0000000000b1', '00000000-0000-0000-0000-0000000000e1', '00000000-0000-0000-0000-000000000012', 'waitlisted', '{\"name\":\"虚构\"}');" 2>&1)"
+            # psql -c exits 1 on an SQL error even with ON_ERROR_STOP=0, and `set -e` would
+            # then kill the step before the assertion — hence the explicit `|| true`.
+            duplicate="$(psql -v ON_ERROR_STOP=0 -c "insert into event_signups (id, org_id, site_id, event_id, member_id, status, form_snapshot) values ('00000000-0000-0000-0000-000000000013', '00000000-0000-0000-0000-0000000000a1', '00000000-0000-0000-0000-0000000000b1', '00000000-0000-0000-0000-0000000000e1', '00000000-0000-0000-0000-000000000012', 'waitlisted', '{\"name\":\"虚构\"}');" 2>&1 || true)"
             echo "$duplicate"
             echo "$duplicate" | grep -q 'uq_event_signups_active' || { echo 'FAIL: the second active signup was not rejected by uq_event_signups_active'; exit 1; }
             echo '-- after the first row is cancelled, a new signup for the same event and member is accepted'

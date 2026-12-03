@@ -1,5 +1,0 @@
-# PostgreSQL 16 verification — 20261203T145737Z
-# database: postgresql+psycopg://***@/event_domain_recheck?host=/tmp/pgsock
-server_version: 16.2
-server_version_num: 160002
-dialect: postgresql
